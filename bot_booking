@@ -1,0 +1,393 @@
+# ============================================================
+#  Настройки бота
+# ============================================================
+BOT_TOKEN = "9035337029:AAHE_T55ZwO2po-VpBAl2ZlZD5Z_tqffMrk"
+ADMIN_ID = 8574462092  # ваш Telegram ID (число)
+
+# ============================================================
+#  Импорты
+# ============================================================
+import asyncio
+import logging
+import sqlite3
+from datetime import datetime
+
+from aiogram import Bot, Dispatcher, F
+from aiogram.client.default import DefaultBotProperties
+from aiogram.filters import CommandStart, Command
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import (
+    Message,
+    CallbackQuery,
+    InlineKeyboardMarkup,
+    InlineKeyboardButton,
+    ReplyKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardRemove,
+)
+
+# Логирование
+logging.basicConfig(level=logging.INFO)
+
+# Имя файла базы данных
+DB_PATH = "bookings.db"
+
+# Создаём бота и диспетчер
+bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
+dp = Dispatcher()
+
+
+# ============================================================
+#  Работа с базой данных SQLite
+# ============================================================
+def init_db() -> None:
+    """Создаёт таблицу bookings, если она ещё не существует."""
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS bookings (
+            id        INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id   INTEGER NOT NULL,
+            username  TEXT,
+            service   TEXT NOT NULL,
+            date_time TEXT NOT NULL,
+            name      TEXT NOT NULL,
+            phone     TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.commit()
+    conn.close()
+
+
+def save_booking(
+    user_id: int,
+    username: str | None,
+    service: str,
+    date_time: str,
+    name: str,
+    phone: str,
+) -> None:
+    """Сохраняет одну заявку в таблицу bookings."""
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        """
+        INSERT INTO bookings (user_id, username, service, date_time, name, phone, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            user_id,
+            username,
+            service,
+            date_time,
+            name,
+            phone,
+            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_stats() -> dict:
+    """Возвращает статистику: общее число заявок, разбивку по услугам, последние 5 заявок."""
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+
+    # Общее количество заявок
+    cur.execute("SELECT COUNT(*) FROM bookings")
+    total = cur.fetchone()[0]
+
+    # Разбивка по услугам (по убыванию популярности)
+    cur.execute(
+        """
+        SELECT service, COUNT(*) AS cnt
+        FROM bookings
+        GROUP BY service
+        ORDER BY cnt DESC
+        """
+    )
+    by_service = cur.fetchall()
+
+    # Последние 5 заявок
+    cur.execute(
+        """
+        SELECT name, phone, service, date_time, created_at
+        FROM bookings
+        ORDER BY id DESC
+        LIMIT 5
+        """
+    )
+    last_bookings = cur.fetchall()
+
+    conn.close()
+    return {"total": total, "by_service": by_service, "last": last_bookings}
+
+
+# ============================================================
+#  Машина состояний (FSM)
+# ============================================================
+class Booking(StatesGroup):
+    service = State()       # Шаг 1: выбор услуги
+    date_time = State()     # Шаг 2: дата и время
+    name = State()          # Шаг 3: имя
+    phone = State()         # Шаг 4: телефон
+    confirm = State()       # Финальный шаг: подтверждение
+
+
+# ============================================================
+#  Клавиатуры
+# ============================================================
+start_kb = InlineKeyboardMarkup(
+    inline_keyboard=[
+        [InlineKeyboardButton(text="📅 Записаться на услугу", callback_data="start_booking")]
+    ]
+)
+
+services_kb = InlineKeyboardMarkup(
+    inline_keyboard=[
+        [InlineKeyboardButton(text="Консультация", callback_data="service:Консультация")],
+        [InlineKeyboardButton(text="Разбор проекта", callback_data="service:Разбор проекта")],
+        [InlineKeyboardButton(text="Настройка под ключ", callback_data="service:Настройка под ключ")],
+    ]
+)
+
+phone_kb = ReplyKeyboardMarkup(
+    keyboard=[[KeyboardButton(text="📱 Отправить номер телефона", request_contact=True)]],
+    resize_keyboard=True,
+    one_time_keyboard=True,
+)
+
+confirm_kb = InlineKeyboardMarkup(
+    inline_keyboard=[
+        [
+            InlineKeyboardButton(text="✅ Подтвердить", callback_data="confirm_yes"),
+            InlineKeyboardButton(text="❌ Отменить", callback_data="confirm_no"),
+        ]
+    ]
+)
+
+
+# ============================================================
+#  Хэндлер /start
+# ============================================================
+@dp.message(CommandStart())
+async def cmd_start(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer(
+        f"👋 Здравствуйте, {message.from_user.first_name}!\n\n"
+        "Это бот для записи на услуги. Нажмите кнопку ниже, чтобы начать.",
+        reply_markup=start_kb,
+    )
+
+
+# ============================================================
+#  Команда /stats (только для админа)
+# ============================================================
+@dp.message(Command("stats"))
+async def cmd_stats(message: Message):
+    # Проверяем, что команду вызвал именно админ
+    if message.from_user.id != ADMIN_ID:
+        await message.answer("⛔ Команда доступна только администратору.")
+        return
+
+    stats = get_stats()
+
+    if stats["total"] == 0:
+        await message.answer("📊 Заявок пока нет.")
+        return
+
+    # Формируем разбивку по услугам
+    services_lines = "\n".join(
+        f"  • {service}: <b>{cnt}</b>" for service, cnt in stats["by_service"]
+    )
+
+    # Формируем последние 5 заявок
+    last_lines = "\n".join(
+        f"  {i}. <b>{name}</b> — {phone} ({service}, {date_time})"
+        for i, (name, phone, service, date_time, _created) in enumerate(stats["last"], start=1)
+    )
+
+    text = (
+        "📊 <b>Статистика заявок</b>\n\n"
+        f"🔢 <b>Всего заявок:</b> {stats['total']}\n\n"
+        "📈 <b>По услугам:</b>\n"
+        f"{services_lines}\n\n"
+        "🕐 <b>Последние 5 заявок:</b>\n"
+        f"{last_lines}"
+    )
+    await message.answer(text)
+
+
+# ============================================================
+#  Шаг 1: нажата кнопка "Записаться" → выбор услуги
+# ============================================================
+@dp.callback_query(F.data == "start_booking")
+async def choose_service(callback: CallbackQuery, state: FSMContext):
+    await state.set_state(Booking.service)
+    await callback.message.answer(
+        "Шаг 1 из 4\nВыберите услугу:",
+        reply_markup=services_kb,
+    )
+    await callback.answer()
+
+
+# ============================================================
+#  Шаг 1 → Шаг 2: услуга выбрана
+# ============================================================
+@dp.callback_query(Booking.service, F.data.startswith("service:"))
+async def service_chosen(callback: CallbackQuery, state: FSMContext):
+    service = callback.data.split(":", 1)[1]
+    await state.update_data(service=service)
+
+    await state.set_state(Booking.date_time)
+    await callback.message.edit_text(f"Услуга: <b>{service}</b>")
+    await callback.message.answer(
+        "Шаг 2 из 4\nНапишите удобную дату и время (например: <i>15 мая, 14:00</i>):"
+    )
+    await callback.answer()
+
+
+# ============================================================
+#  Шаг 2 → Шаг 3: дата и время введены
+# ============================================================
+@dp.message(Booking.date_time)
+async def date_time_entered(message: Message, state: FSMContext):
+    await state.update_data(date_time=message.text.strip())
+
+    await state.set_state(Booking.name)
+    await message.answer("Шаг 3 из 4\nКак вас зовут? Напишите имя:")
+
+
+# ============================================================
+#  Шаг 3 → Шаг 4: имя введено
+# ============================================================
+@dp.message(Booking.name)
+async def name_entered(message: Message, state: FSMContext):
+    await state.update_data(name=message.text.strip())
+
+    await state.set_state(Booking.phone)
+    await message.answer(
+        "Шаг 4 из 4\nОтправьте номер телефона текстом или нажмите кнопку ниже:",
+        reply_markup=phone_kb,
+    )
+
+
+# ============================================================
+#  Шаг 4 → Шаг 5: телефон получен
+# ============================================================
+@dp.message(Booking.phone, F.contact | F.text)
+async def phone_entered(message: Message, state: FSMContext):
+    if message.contact is not None:
+        phone = message.contact.phone_number
+    else:
+        phone = message.text.strip()
+
+    await state.update_data(phone=phone)
+
+    await message.answer("Проверьте данные заявки:", reply_markup=ReplyKeyboardRemove())
+
+    data = await state.get_data()
+
+    summary = (
+        "📋 <b>Ваша заявка:</b>\n\n"
+        f"🔹 <b>Услуга:</b> {data['service']}\n"
+        f"🕒 <b>Дата и время:</b> {data['date_time']}\n"
+        f"👤 <b>Имя:</b> {data['name']}\n"
+        f"📞 <b>Телефон:</b> {data['phone']}\n\n"
+        "Всё верно?"
+    )
+    await message.answer(summary, reply_markup=confirm_kb)
+
+    await state.set_state(Booking.confirm)
+
+
+# ============================================================
+#  Шаг 5: подтверждение
+# ============================================================
+@dp.callback_query(Booking.confirm, F.data == "confirm_yes")
+async def confirm_yes(callback: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    user = callback.from_user
+
+    # 1) Сохраняем заявку в базу данных
+    save_booking(
+        user_id=user.id,
+        username=user.username,
+        service=data["service"],
+        date_time=data["date_time"],
+        name=data["name"],
+        phone=data["phone"],
+    )
+
+    # 2) Ссылка на профиль клиента
+    if user.username:
+        profile_link = f"@{user.username}"
+    else:
+        profile_link = f'<a href="tg://user?id={user.id}">Профиль клиента</a>'
+
+    # 3) Отправляем заявку админу
+    admin_text = (
+        "🔔 <b>Новая заявка!</b>\n\n"
+        f"🔹 <b>Услуга:</b> {data['service']}\n"
+        f"🕒 <b>Дата и время:</b> {data['date_time']}\n"
+        f"👤 <b>Имя:</b> {data['name']}\n"
+        f"📞 <b>Телефон:</b> {data['phone']}\n"
+        f"🔗 <b>Клиент:</b> {profile_link}\n"
+        f"🆔 <b>ID:</b> <code>{user.id}</code>"
+    )
+
+    try:
+        await bot.send_message(ADMIN_ID, admin_text)
+    except Exception as e:
+        logging.error(f"Не удалось отправить заявку админу: {e}")
+
+    # 4) Сообщаем клиенту об успехе
+    await callback.message.edit_text("✅ Заявка принята! Скоро с вами свяжемся.")
+    await callback.message.answer(
+        "Хотите записаться ещё раз?",
+        reply_markup=start_kb,
+    )
+
+    await state.clear()
+    await callback.answer()
+
+
+# ============================================================
+#  Шаг 5: отмена
+# ============================================================
+@dp.callback_query(Booking.confirm, F.data == "confirm_no")
+async def confirm_no(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.message.edit_text("❌ Заявка отменена.")
+    await callback.message.answer(
+        "Если захотите записаться снова — нажмите кнопку:",
+        reply_markup=start_kb,
+    )
+    await callback.answer()
+
+
+# ============================================================
+#  Запуск бота
+# ============================================================
+async def main():
+    # Инициализируем базу данных при старте
+    init_db()
+    # Удаляем вебхук и запускаем polling
+    await bot.delete_webhook(drop_pending_updates=True)
+    await dp.start_polling(bot)
+
+
+# Запуск для Google Colab (в ячейке можно просто вызвать: await main())
+await main()
+
+# ------------------------------------------------------------
+# Для локального ПК раскомментируйте блок ниже и закомментируйте
+# строку "await main()" выше:
+# ------------------------------------------------------------
+# if __name__ == "__main__":
+#     asyncio.run(main())
