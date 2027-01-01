@@ -8,6 +8,8 @@ ADMIN_ID = 8574462092  # ваш Telegram ID (число)
 # ============================================================
 #  Импорты
 # ============================================================
+from datetime import datetime
+from sheets import add_lead_to_sheet
 import asyncio
 import logging
 import sqlite3
@@ -315,7 +317,7 @@ async def confirm_yes(callback: CallbackQuery, state: FSMContext):
     data = await state.get_data()
     user = callback.from_user
 
-    # 1) Сохраняем заявку в базу данных
+       # 1) Сохраняем заявку в базу данных
     save_booking(
         user_id=user.id,
         username=user.username,
@@ -324,6 +326,16 @@ async def confirm_yes(callback: CallbackQuery, state: FSMContext):
         name=data["name"],
         phone=data["phone"],
     )
+
+    # Отправляем заявку в Google Таблицу
+    now = datetime.now().strftime("%d.%m.%Y %H:%M")
+    await add_lead_to_sheet(
+        date_str=now,
+        name=data["name"],
+        phone=data["phone"],
+        service=f"{data['service']} ({data['date_time']})",
+    )
+
 
     # 2) Ссылка на профиль клиента
     if user.username:
